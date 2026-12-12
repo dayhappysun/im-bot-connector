@@ -867,6 +867,10 @@ def _parse_openclaw_output(stdout, room_id):
 
 IMBOT_APPROVAL_TIMEOUT = int(os.environ.get('IMBOT_APPROVAL_TIMEOUT', '300'))
 IMBOT_APPROVAL_ENABLED = os.environ.get('IMBOT_APPROVAL_ENABLED', '1') not in ('0', 'false', 'no')
+# How long to wait for the child to connect its approval socket. The plugin
+# connects at discovery time, so seconds. Bounded to avoid leaking a thread
+# and a socket file per turn when the plugin is missing.
+APPROVAL_ACCEPT_TIMEOUT = int(os.environ.get('IMBOT_APPROVAL_ACCEPT_TIMEOUT', '45'))
 
 _approval_lock = threading.Lock()
 _approval_pending = {}   # approval_id -> dict(choice=None, event=threading.Event())
@@ -919,7 +923,11 @@ def _approval_serve(sock_path, room_id, emit_request):
 
     conn = None
     try:
-        srv.settimeout(IMBOT_AGENT_TIMEOUT)
+        # The child connects within a few seconds of start (the plugin
+        # registers at discovery time). A long accept timeout would leak one
+        # thread + socket file per turn whenever the plugin fails to load, so
+        # bound it and let the turn proceed without a bridge.
+        srv.settimeout(APPROVAL_ACCEPT_TIMEOUT)
         try:
             conn, _ = srv.accept()
         except Exception as e:
