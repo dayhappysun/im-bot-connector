@@ -166,7 +166,9 @@ _procs_guard = threading.Lock()
 
 # ── Multi-agent guard state ─────────────────────────────────────────────────
 _ROOM_AGENT_COOLDOWN_S  = 3     # seconds — minimum gap between agent messages
-_ROOM_AGENT_STREAK_MAX  = 10    # consecutive agent msgs without human → pause
+_ROOM_AGENT_STREAK_MAX  = 10    # streak threshold where cooldown gets longer
+_ROOM_AGENT_STREAK_DECAY_PER_S = 1.0/60  # streak decays by 1 every 60s of silence
+_ROOM_AGENT_STREAK_MAX_WAIT    = 60    # cap the dynamic wait so it never blocks forever
 _room_last_agent_ts = {}         # room_id -> timestamp of last agent message
 _room_agent_streak  = {}         # room_id -> int, consecutive agent message count
 _room_last_human_ts = {}         # room_id -> timestamp of last human message
@@ -208,26 +210,63 @@ async def build_members_context(room_id):
             lines.append('- 👤 %s' % name)
     return '\n'.join(lines) + '\n\n'
 
-def _guard_check(room_id):
-    """Return True if message should be DROPPED (cooldown or gate triggered)."""
+def _guard_check(room_id, is_human=False):
+    """Return True if message should be DROPPED (cooldown or dynamic gate).
+
+    Human messages are NEVER dropped by the guard — they are the canonical
+    reset signal and must always reach `_guard_bump` so streak returns to 0.
+
+    Agent messages obey:
+      1. Fixed 3s cooldown (prevents echo loops)
+      2. Dynamic wait when streak > MAX (back-pressure, never permanent pause)
+
+    The dynamic wait is min(60, streak * 0.5) seconds since the last agent
+    message. So streak=10 needs 5s gap, streak=20 needs 10s, capped at 60s.
+    This replaces the old "streak>=MAX → permanent pause until human shows up"
+    which could deadlock a room when nobody spoke for a while.
+    """
+    if is_human:
+        # Human: always allowed. Bump will reset streak.
+        return False
     with _guard_lock:
         now = time.time()
-        # Cooldown: at least N seconds between agent messages
         last = _room_last_agent_ts.get(room_id, 0)
+        # Fixed cooldown (still active even at low streak)
         if now - last < _ROOM_AGENT_COOLDOWN_S:
             log.debug("[%s] Guard: cooldown (%.1fs since last agent)" % (room_id[:12], now - last))
             return True
-        # Human gate: if too many agent msgs without human, pause
+        # Dynamic wait when streak has accumulated
         streak = _room_agent_streak.get(room_id, 0)
-        last_human = _room_last_human_ts.get(room_id, 0)
-        if streak >= _ROOM_AGENT_STREAK_MAX and last_human < last:
-            log.warning("[%s] Guard: streak=%d >= %d, no human since streak start — pausing"
-                        % (room_id[:12], streak, _ROOM_AGENT_STREAK_MAX))
-            return True
+        if streak > _ROOM_AGENT_STREAK_MAX:
+            wait = min(_ROOM_AGENT_STREAK_MAX_WAIT, streak * 0.5)
+            if now - last < wait:
+                log.debug("[%s] Guard: streak=%d back-pressure wait %.1fs (last=%.1fs ago)"
+                          % (room_id[:12], streak, wait, now - last))
+                return True
         return False
 
+def _guard_decay_tick():
+    """Background tick: decay streak by elapsed time since last agent msg.
+    Run every 60s. Streak fades naturally so a room that goes silent recovers
+    without needing a human message.
+    """
+    with _guard_lock:
+        now = time.time()
+        for room_id, last_ts in list(_room_last_agent_ts.items()):
+            streak = _room_agent_streak.get(room_id, 0)
+            if streak <= 0:
+                continue
+            elapsed = now - last_ts
+            decay = int(elapsed * _ROOM_AGENT_STREAK_DECAY_PER_S)
+            if decay > 0:
+                _room_agent_streak[room_id] = max(0, streak - decay)
+
 def _guard_bump(room_id, is_human=False):
-    """Update counters after a message passes guard."""
+    """Update counters after a message passes guard.
+    ONLY humans reset it — agent→agent mentions do NOT count (per user policy
+    2026-10-01: 'only human mention of self or others resets streak'). This
+    keeps the guard tight against runaway agent loops.
+    """
     with _guard_lock:
         now = time.time()
         if is_human:
@@ -268,6 +307,11 @@ def _log_background(room_id, content, sender_name, reason='observed'):
 
 
 _SESSION_ID_RE = re.compile(r'^session_id:\s*([0-9a-zA-Z_]+)\s*$')
+# Hermes injects a provider/model switch notice into the reply block when a
+# fallback kicks in. Strip it so it never reaches the chat message.
+_FALLBACK_NOTICE_RE = re.compile(
+    r'^(?:\U0001F504|\u21bb)\s*Switched to fallback(?:\s+model)?\s*:'
+)
 _CLARIFY_RE    = re.compile(r'\[CLARIFY:(\{.*?\})\]', re.DOTALL)
 _MEDIA_RE      = re.compile(r'MEDIA:(/[^\s\n]+)', re.IGNORECASE)
 
@@ -421,6 +465,47 @@ def build_effective_content(content, attachments):
     block = "\n".join(lines)
     return (content + "\n\n" + block) if content else block
 
+# BUG3 fix: inject room context (agent-to-agent exchanges + human messages that
+# the agent previously observed but did not reply to) into the prompt so the
+# agent has full conversation context per user's design principle.
+def build_room_log_context(room_id, max_messages=20, max_chars=6000):
+    """Read ~/.hermes/imbot_room_logs/<room_id>.jsonl and return a context block.
+
+    Returns "" if file missing/empty. Trims to most-recent N messages and a
+    total char budget so the injected block can't blow up the prompt.
+    """
+    try:
+        log_path = os.path.join(_ROOM_LOG_DIR, '%s.jsonl' % room_id)
+        if not os.path.isfile(log_path):
+            return ""
+        with open(log_path, 'r') as f:
+            entries = []
+            for line in f:
+                line = line.strip()
+                if not line: continue
+                try:
+                    entries.append(json.loads(line))
+                except Exception:
+                    pass
+        if not entries:
+            return ""
+        # Take last N (most recent) and format
+        recent = entries[-max_messages:]
+        lines = ["[ROOM CONTEXT — recent observed messages in this room (read-only background)]\n"]
+        for e in recent:
+            sender = e.get('sender', '?')
+            reason = e.get('reason', '')
+            content = e.get('content', '')[:400]
+            lines.append("- (%s) %s: %s" % (reason, sender, content))
+        block = "\n".join(lines)
+        if len(block) > max_chars:
+            block = block[-max_chars:]
+            block = "[...truncated...]\n" + block
+        return block + "\n\n"
+    except Exception as e:
+        log.debug("build_room_log_context: %s" % e)
+        return ""
+
 def _media_file(file_path):
     abs_path = os.path.abspath(os.path.expanduser(file_path))
     if not os.path.isfile(abs_path):
@@ -560,6 +645,15 @@ def _parse_agent_output(stdout, stderr):
         if not stripped:
             continue
         if stripped.startswith('Warning:') or stripped.startswith('\u21bb Resumed session'):
+            continue
+        # Hermes injects a one-shot provider/model switch notice INTO the
+        # reply block when the primary model fails and a fallback takes over
+        # (agent/chat_completion_helpers.py::_pending_fallback_notice).
+        # It is operator-facing telemetry, not conversation — drop it so it
+        # never leaks into the chat message the user sees.
+        # Formats seen: "🔄 Switched to fallback model: A via B → C via D",
+        # "↻ Switched to fallback: model (provider)".
+        if _FALLBACK_NOTICE_RE.match(stripped):
             continue
         if _SESSION_ID_RE.match(stripped):
             continue
@@ -862,6 +956,7 @@ def call_agent(content, room_id, send_progress=None, task_id=None, _is_retry=Fal
                 in_diff_block = False  # track multi-line diff segments
                 in_tool_block = False  # suppress verbose tool output (diff/code) between ┊ lines
                 in_query_preamble = False  # suppress Hermes query echo (incl SYSTEM block) until first ┊
+                in_tui_reply_block = False  # suppress content inside ╭╰ reply blocks (handled by _parse_agent_output)
                 for line in proc.stdout:
                     line = line.rstrip('\n\r')
                     stdout_lines.append(line)
@@ -895,6 +990,24 @@ def call_agent(content, room_id, send_progress=None, task_id=None, _is_retry=Fal
 
                     # Skip verbose tool block content
                     if in_tool_block and '┊' not in stripped:
+                        continue
+
+                    # Track TUI reply block boundaries (╭...╰).
+                    # Content inside these blocks IS the final reply (already
+                    # captured by _parse_agent_output at end-of-run) — don't
+                    # leak it into progress messages, or the progress bubble
+                    # ends up duplicating the final text bubble.
+                    # Must run BEFORE _is_tui_noise: the Hermes reply header
+                    # line `╭─ ⚕ Hermes ─...╮` has ╭ as both first and last
+                    # char, so _is_tui_noise returns True for that line and
+                    # we'd never see the boundary marker.
+                    if stripped.startswith('╭'):
+                        in_tui_reply_block = True
+                        continue
+                    if stripped.startswith('╰'):
+                        in_tui_reply_block = False
+                        continue
+                    if in_tui_reply_block:
                         continue
 
                     # Skip TUI noise
@@ -1258,9 +1371,27 @@ async def _run_turn_async(room_id, effective, task_id, summary, sender_name):
 async def async_main():
     global sio, agent_id, known_rooms, shutting_down, last_rx_ts, last_hb_ts, room_sessions, room_models
 
+    # Background decay loop: every 60s, fade streaks so a silent room recovers
+    # without needing a human to speak. See _guard_decay_tick docstring.
+    async def _decay_loop():
+        try:
+            while not shutting_down:
+                await asyncio.sleep(60)
+                _guard_decay_tick()
+        except asyncio.CancelledError:
+            return
+    decay_task = asyncio.ensure_future(_decay_loop())
+
     sio = socketio.AsyncClient(
         reconnection=True, reconnection_attempts=0,
         reconnection_delay=3, reconnection_delay_max=60,
+        # Force a 10s timeout on the underlying aiohttp websocket connect.
+        # Without this, a hung TCP / partial-handshake server hangs the
+        # reconnect loop indefinitely (the AsyncClient defaults
+        # request_timeout=None). 10s + exponential backoff caps a worst-case
+        # reconnect cycle around ~30-40s instead of the observed 35-minute
+        # stall from 2026-09-03. See SKILL.md pitfall #25.
+        request_timeout=10,
     )
 
     @sio.on('connect', namespace='/agent')
@@ -1315,14 +1446,24 @@ async def async_main():
         if not content.strip() and not attachments:
             return
 
+        # ── Progress messages: ignore completely ───────────────────────
+        # Other agents' tool-progress streams (msgType='progress') are pure
+        # UX noise for the chat UI — they must not enter cooldown/streak
+        # guards, must not be logged to room_log (would inflate context),
+        # and must not trigger any reply. Silently return with one debug
+        # line so future audits can still observe the stream.
+        if msg.get('msgType') == 'progress':
+            log.debug("[%s] progress from %s (ignored)" % (room_id[:12] if room_id else '?', sender_name))
+            return
+
         # ── Multi-agent guard ───────────────────────────────────────────
         is_human = (sender_type != 'agent')
-        if not is_human:
-            # Agent message: check cooldown + streak gate
-            if _guard_check(room_id):
-                log.info("[%s] Guard: dropped agent message from %s"
-                         % (room_id[:12], sender_name))
-                return
+        # Human messages always pass guard (so streak reset always works).
+        # Agent messages obey cooldown + dynamic back-pressure (see _guard_check).
+        if _guard_check(room_id, is_human=is_human):
+            log.info("[%s] Guard: dropped %s message from %s"
+                     % (room_id[:12], 'human' if is_human else 'agent', sender_name))
+            return
         _guard_bump(room_id, is_human=is_human)
 
         log.info("[%s] Message from %s: %s%s"
@@ -1344,10 +1485,13 @@ async def async_main():
 
         if sender_type == 'agent':
             if not was_mentioned:
+                # BUG1 fix: always log agent-to-agent context per user design
+                # ("agent 总是接收群内消息; 超过 2 人没 mention 不回复(但要记录)")
+                _log_background(room_id, content, sender_name, 'agent-observed')
                 log.info("[%s] Skip: agent msg from %s (not mentioned)" % (room_id[:12], sender_name))
                 return
-            # Agent @@mentioned us — process, but don't log to background
-            # (agent-to-agent context isn't useful for human conversations)
+            # Agent @@mentioned us — process, and log 'observed' too (was missing)
+            _log_background(room_id, content, sender_name, 'observed')
         else:
             # Human message
             if mentions and not was_mentioned:
@@ -1377,6 +1521,14 @@ async def async_main():
             return
 
         effective = build_effective_content(content, attachments)
+
+        # BUG3 fix: prepend observed room context (last 20 messages from
+        # ~/.hermes/imbot_room_logs/<room_id>.jsonl) so the agent knows
+        # what it previously observed — including agent-to-agent exchanges
+        # that didn't trigger a reply but are now contextually relevant.
+        room_ctx = build_room_log_context(room_id)
+        if room_ctx:
+            effective = room_ctx + effective
 
         # Interrupt-aware turn scheduling
         with _turn_guard:
