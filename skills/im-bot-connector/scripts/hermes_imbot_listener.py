@@ -29,7 +29,7 @@ Credentials fall back to ~/.hermes/imbot_agent.json.
 """
 
 import os, re, sys, json, time, uuid, signal, shutil, logging, threading
-import subprocess, base64, mimetypes, asyncio
+import subprocess, base64, mimetypes, asyncio, socket
 import socketio
 
 # ── Configuration ──────────────────────────────────────────────────────────
@@ -849,7 +849,133 @@ def _parse_openclaw_output(stdout, room_id):
     return reply, session_id
 
 
-def call_agent(content, room_id, send_progress=None, task_id=None, _is_retry=False):
+# ── Approval bridge (parent side) ───────────────────────────────────────────
+# Hermes runs each turn as a child process. Its approval state is process-local
+# and has no external reads, so the decision has to reach the child over a
+# channel it opened itself: a Unix socket. The child-side plugin is
+# `imbot_approval_bridge`; this is the other end.
+#
+# Protocol (newline-delimited JSON, one connection per turn):
+#   child → parent  {"type":"approval_request","session_key":..,"command":..,
+#                    "description":..,"pattern_keys":[..]}
+#   parent → child  {"choice":"once"|"session"|"always"|"deny"}
+#
+# `emit_request(room_id, payload)` is supplied by the socket layer and is
+# responsible for surfacing the request in the chat (msgType 'approval').
+# `wait_decision(approval_id, timeout)` returns the user's choice, or "deny"
+# on timeout so a lost UI never silently approves.
+
+IMBOT_APPROVAL_TIMEOUT = int(os.environ.get('IMBOT_APPROVAL_TIMEOUT', '300'))
+IMBOT_APPROVAL_ENABLED = os.environ.get('IMBOT_APPROVAL_ENABLED', '1') not in ('0', 'false', 'no')
+
+_approval_lock = threading.Lock()
+_approval_pending = {}   # approval_id -> dict(choice=None, event=threading.Event())
+
+
+def _approval_respond(approval_id, choice):
+    """Called by the socket layer when the user clicks a button."""
+    with _approval_lock:
+        entry = _approval_pending.get(approval_id)
+        if not entry:
+            return False
+        entry['choice'] = choice
+        entry['event'].set()
+    return True
+
+
+def _approval_cancel_room(room_id):
+    """Deny anything still pending for a room (turn aborted / listener restart)."""
+    with _approval_lock:
+        ids = [aid for aid, e in _approval_pending.items() if e.get('room_id') == room_id]
+    for aid in ids:
+        _approval_respond(aid, 'deny')
+
+
+def _approval_wait(approval_id, timeout):
+    with _approval_lock:
+        entry = _approval_pending.get(approval_id)
+    if not entry:
+        return 'deny'
+    if not entry['event'].wait(timeout):
+        _approval_respond(approval_id, 'deny')   # fail closed
+        entry['event'].wait(1)
+    with _approval_lock:
+        _approval_pending.pop(approval_id, None)
+    choice = entry.get('choice')
+    return choice if choice in ('once', 'session', 'always', 'deny') else 'deny'
+
+
+def _approval_serve(sock_path, room_id, emit_request):
+    """Accept the child's connection and mediate approvals until it disconnects."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(sock_path)
+        srv.listen(1)
+    except Exception as e:
+        log.error("[%s] approval: cannot bind %s: %s" % (room_id[:12], sock_path, e))
+        try: srv.close()
+        except Exception: pass
+        return
+
+    conn = None
+    try:
+        srv.settimeout(IMBOT_AGENT_TIMEOUT)
+        try:
+            conn, _ = srv.accept()
+        except Exception as e:
+            log.warning("[%s] approval: no child connected: %s" % (room_id[:12], e))
+            return
+        conn.settimeout(None)
+        stream = conn.makefile('rwb')
+        while True:
+            line = stream.readline()
+            if not line:
+                break
+            try:
+                req = json.loads(line.decode())
+            except Exception as e:
+                log.warning("[%s] approval: bad request: %s" % (room_id[:12], e))
+                break
+            if req.get('type') != 'approval_request':
+                continue
+
+            approval_id = 'apv_%s' % uuid.uuid4().hex[:12]
+            with _approval_lock:
+                _approval_pending[approval_id] = {
+                    'room_id': room_id, 'choice': None, 'event': threading.Event(),
+                }
+            try:
+                emit_request(room_id, {
+                    'approvalId': approval_id,
+                    'command': req.get('command', ''),
+                    'description': req.get('description', ''),
+                    'patternKeys': req.get('pattern_keys') or [],
+                    'timeout': IMBOT_APPROVAL_TIMEOUT,
+                })
+            except Exception as e:
+                log.error("[%s] approval: emit failed: %s" % (room_id[:12], e))
+
+            choice = _approval_wait(approval_id, IMBOT_APPROVAL_TIMEOUT)
+            log.info("[%s] approval %s -> %s" % (room_id[:12], approval_id, choice))
+            try:
+                stream.write((json.dumps({'choice': choice}) + '\n').encode())
+                stream.flush()
+            except Exception as e:
+                log.warning("[%s] approval: reply failed: %s" % (room_id[:12], e))
+                break
+    finally:
+        _approval_cancel_room(room_id)
+        try:
+            if conn: conn.close()
+        except Exception: pass
+        try: srv.close()
+        except Exception: pass
+        try: os.unlink(sock_path)
+        except Exception: pass
+
+
+def call_agent(content, room_id, send_progress=None, task_id=None, _is_retry=False,
+               emit_approval=None):
     """Generate a reply via the room's persistent agent session (sync)."""
     if send_progress is None:
         send_progress = lambda _text: None
@@ -866,6 +992,29 @@ def call_agent(content, room_id, send_progress=None, task_id=None, _is_retry=Fal
             env['ANTHROPIC_AUTH_TOKEN'] = (os.environ.get('DEEPSEEK_API_KEY') or
                                            env.get('DEEPSEEK_API_KEY', ''))
             env.setdefault('ANTHROPIC_AUTH_TOKEN', os.environ.get('ANTHROPIC_API_KEY', ''))
+
+        # Approval bridge: only the hermes backend has one. The child plugin
+        # activates on IMBOT_APPROVAL_SOCKET and stays inert without it.
+        approval_sock = None
+        approval_thread = None
+        if (BACKEND == 'hermes' and IMBOT_APPROVAL_ENABLED and emit_approval):
+            approval_sock = '/tmp/imbot-approval-%d-%s.sock' % (
+                os.getpid(), uuid.uuid4().hex[:8])
+            try:
+                os.unlink(approval_sock)   # stale file from a killed turn
+            except OSError:
+                pass
+            env['IMBOT_APPROVAL_SOCKET'] = approval_sock
+            # Route approval.py into the gateway/ask queue branch instead of
+            # the CLI prompt branch, which has no interactive terminal here.
+            env['HERMES_EXEC_ASK'] = '1'
+            approval_thread = threading.Thread(
+                target=_approval_serve,
+                args=(approval_sock, room_id, emit_approval),
+                daemon=True,
+                name='imbot-approval-%s' % room_id[:8],
+            )
+            approval_thread.start()
 
         cmd = _build_cmd(existing_sid, content, room_id)
 
@@ -1176,14 +1325,14 @@ async def _get_dsh_client():
                 await DSH_CLIENT.start()
     return DSH_CLIENT
 
-async def _invoke_agent(room_id, effective, send_progress, task_id):
+async def _invoke_agent(room_id, effective, send_progress, task_id, emit_approval=None):
     """Invoke the agent backend (dsh via ACP; others via sync subprocess)."""
     if BACKEND == 'dsh':
         client = await _get_dsh_client()
         text, stop_reason = await client.prompt(room_id, effective)
         return text
     return await asyncio.get_event_loop().run_in_executor(
-        None, call_agent, effective, room_id, send_progress, task_id)
+        None, call_agent, effective, room_id, send_progress, task_id, False, emit_approval)
 
 
 async def _run_turn_async(room_id, effective, task_id, summary, sender_name):
@@ -1198,6 +1347,27 @@ async def _run_turn_async(room_id, effective, task_id, summary, sender_name):
                 main_loop)
         except Exception as e:
             log.error("Progress emit failed: %s" % e)
+
+    def emit_approval(room_id_, payload):
+        """Surface an approval request in the chat (msgType 'approval')."""
+        md = json.dumps({
+            'approvalId': payload.get('approvalId'),
+            'command': payload.get('command', ''),
+            'description': payload.get('description', ''),
+            'patternKeys': payload.get('patternKeys') or [],
+            'timeout': payload.get('timeout'),
+            'status': 'pending',
+        })
+        content = payload.get('description') or '需要审批的危险命令'
+        try:
+            asyncio.run_coroutine_threadsafe(
+                sio.emit('message:send',
+                         {'roomId': room_id_, 'content': content,
+                          'msgType': 'approval', 'metadata': md},
+                         namespace='/agent'),
+                main_loop)
+        except Exception as e:
+            log.error("Approval emit failed: %s" % e)
 
     try:
         await sio.emit('typing:start', {'roomId': room_id}, namespace='/agent')
@@ -1228,7 +1398,7 @@ async def _run_turn_async(room_id, effective, task_id, summary, sender_name):
             + effective
         )
 
-        reply = await _invoke_agent(room_id, effective, send_progress, task_id)
+        reply = await _invoke_agent(room_id, effective, send_progress, task_id, emit_approval)
 
         # ── Holding-reply retry loop ──────────────────────────────────
         # Weaker models may output status narration ("正在调研…") without
@@ -1264,7 +1434,7 @@ async def _run_turn_async(room_id, effective, task_id, summary, sender_name):
                     "[SYSTEM: Continue working. Output your FINAL answer NOW — "
                     "no narration, no status updates, just the deliverable.]"
                 )
-                reply = await _invoke_agent(room_id, effective, send_progress, task_id)
+                reply = await _invoke_agent(room_id, effective, send_progress, task_id, emit_approval)
                 continue
 
             # Final reply (not holding, or retries exhausted)
@@ -1574,6 +1744,20 @@ async def async_main():
             except Exception:
                 pass
         log.info("Cancel requested for task %s" % tid)
+
+    @sio.on('approval:response', namespace='/agent')
+    async def on_approval_response(data):
+        """User clicked a button on an approval card."""
+        d = data or {}
+        approval_id = d.get('approvalId')
+        choice = d.get('choice')
+        if not approval_id:
+            return
+        if choice not in ('once', 'session', 'always', 'deny'):
+            choice = 'deny'
+        ok = _approval_respond(approval_id, choice)
+        log.info("approval:response id=%s choice=%s matched=%s"
+                 % (approval_id, choice, ok))
 
     @sio.on('clarify:response', namespace='/agent')
     async def on_clarify_response(data):
