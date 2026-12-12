@@ -1045,7 +1045,6 @@ def call_agent(content, room_id, send_progress=None, task_id=None, _is_retry=Fal
             # proc.communicate() buffers everything — progress is lost during execution.
             stdout_lines = []
             stderr_lines = []
-            import threading
 
             def read_stderr():
                 nonlocal stderr_lines
@@ -1283,7 +1282,6 @@ def call_agent(content, room_id, send_progress=None, task_id=None, _is_retry=Fal
                 return friendly
             return "Sorry, I didn't get a response. Could you try again?"
         # Strip "Timeout — denying command" prefix from agent output
-        import re
         reply = re.sub(r'^\s*⏱\s*Timeout\s*—\s*denying command\s*\n?', '', reply)
         return reply
 
