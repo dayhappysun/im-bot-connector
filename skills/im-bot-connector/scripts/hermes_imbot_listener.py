@@ -507,6 +507,17 @@ def build_room_log_context(room_id, max_messages=20, max_chars=6000):
         return ""
 
 def _media_file(file_path):
+    """Read a MEDIA: file for the LEGACY inline path (small files only).
+
+    Returns (mime, base64, name) or (None, None, None).
+
+    Inline base64 over socket.io is only safe for small files. engine.io
+    drops any packet larger than maxHttpBufferSize WITHOUT notifying the
+    sender — emit() resolves, the server handler never runs, and the
+    connection is torn down, taking every later message in the same turn
+    (including the text reply) with it. _parse_media therefore routes
+    anything over _INLINE_MAX_BYTES through _upload_media_file instead.
+    """
     abs_path = os.path.abspath(os.path.expanduser(file_path))
     if not os.path.isfile(abs_path):
         log.warning("MEDIA: file not found: %s" % abs_path)
@@ -521,7 +532,62 @@ def _media_file(file_path):
         log.warning("MEDIA: read error for %s: %s" % (abs_path, e))
         return None, None, None
 
+
+# Files at or below this size still go inline (fast path, one emit). Above it
+# they are uploaded over HTTP and referenced by attachment id. The threshold
+# is well under the server's 12 MB transport ceiling even after base64's ~33%
+# inflation, and it keeps the socket free for normal chat traffic.
+_INLINE_MAX_BYTES = int(os.environ.get('IMBOT_INLINE_MAX_BYTES', str(600 * 1024)))
+
+
+async def _upload_media_file(file_path, room_id):
+    """Upload a file over HTTP and return the server's attachment record.
+
+    Returns the parsed attachment dict (id/fileName/mimeType/fileSize/
+    downloadUrl/thumbnailUrl) or None on any failure. Never raises — a
+    failed attachment must not kill the turn's text reply.
+    """
+    abs_path = os.path.abspath(os.path.expanduser(file_path))
+    if not os.path.isfile(abs_path):
+        log.warning("MEDIA: file not found: %s" % abs_path)
+        return None
+    name = os.path.basename(abs_path)
+    mime, _ = mimetypes.guess_type(abs_path)
+    mime = mime or 'application/octet-stream'
+    try:
+        import aiohttp
+        form = aiohttp.FormData()
+        form.add_field('token', INVITE_CODE)
+        form.add_field('roomId', room_id)
+        with open(abs_path, 'rb') as fh:
+            form.add_field('file', fh, filename=name, content_type=mime)
+            timeout = aiohttp.ClientTimeout(total=600)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                url = IMBOT_URL.rstrip('/') + '/api/files/agent/upload'
+                async with session.post(url, data=form) as resp:
+                    if resp.status != 201:
+                        body = (await resp.text())[:300]
+                        log.warning("[%s] MEDIA upload HTTP %s for %s: %s"
+                                    % (room_id[:12], resp.status, name, body))
+                        return None
+                    att = await resp.json()
+        log.info("[%s] MEDIA: uploaded %s (%s, %d bytes) -> attachment %s"
+                 % (room_id[:12], name, mime, os.path.getsize(abs_path), att.get('id')))
+        return att
+    except Exception as e:
+        log.warning("[%s] MEDIA upload failed for %s: %s" % (room_id[:12], name, e))
+        return None
+
+
 def _parse_media(text, room_id):
+    """Split MEDIA: tags out of a reply.
+
+    Returns (clean_text, attachments) where each attachment is EITHER
+      {'fileName', 'mimeType', 'data'}      — small file, sent inline
+      {'_upload_path', 'fileName'}          — large file, to be uploaded over
+                                              HTTP by the caller; the socket
+                                              packet then carries only a ref
+    """
     matches = _MEDIA_RE.findall(text or '')
     if not matches:
         return text, []
@@ -533,9 +599,22 @@ def _parse_media(text, room_id):
         if fp in seen:
             continue
         seen.add(fp)
+
+        abs_path = os.path.abspath(os.path.expanduser(fp))
+        try:
+            size = os.path.getsize(abs_path)
+        except OSError:
+            log.warning("MEDIA: file not found: %s" % abs_path)
+            continue
+
+        if size > _INLINE_MAX_BYTES:
+            attachments.append({'_upload_path': fp, 'fileName': os.path.basename(abs_path)})
+            continue
+
         mime, b64, name = _media_file(fp)
         if b64:
-            log.info("[%s] MEDIA: encoded %s (%s, %d chars)" % (room_id[:12], name, mime, len(b64)))
+            log.info("[%s] MEDIA: encoded %s (%s, %d chars)"
+                     % (room_id[:12], name, mime, len(b64)))
             attachments.append({'fileName': name, 'mimeType': mime, 'data': b64})
     return clean, attachments
 
@@ -1446,9 +1525,43 @@ async def _run_turn_async(room_id, effective, task_id, summary, sender_name):
             # Final reply (not holding, or retries exhausted)
             break
 
-        # Send attachments (only on final reply)
+        # Send attachments (only on final reply).
+        #
+        # Two shapes, because a large inline base64 packet makes engine.io
+        # drop the connection and silently lose this whole turn (attachments
+        # AND the text reply that follows). Large files are uploaded over HTTP
+        # first and referenced by attachment id, so the socket packet stays a
+        # few hundred bytes no matter how big the file is.
         for att in attachments:
             try:
+                if '_upload_path' in att:
+                    uploaded = await _upload_media_file(att['_upload_path'], room_id)
+                    if not uploaded:
+                        # Tell the user rather than silently dropping it.
+                        await sio.emit('message:send', {
+                            'roomId': room_id,
+                            'content': '⚠️ 文件 %s 上传失败（详见服务端日志）' % att.get('fileName', 'file'),
+                            'msgType': 'text',
+                        }, namespace='/agent')
+                        continue
+                    meta = json.dumps({'attachments': [{
+                        'id': uploaded['id'],
+                        'fileName': uploaded.get('fileName') or att.get('fileName', 'file'),
+                        'mimeType': uploaded.get('mimeType', 'application/octet-stream'),
+                        'fileSize': uploaded.get('fileSize', 0),
+                        'downloadUrl': uploaded.get('downloadUrl'),
+                        'thumbnailUrl': uploaded.get('thumbnailUrl'),
+                    }]})
+                    await sio.emit('message:send', {
+                        'roomId': room_id,
+                        'content': uploaded.get('fileName') or att.get('fileName', 'file'),
+                        'msgType': 'file',
+                        'metadata': meta,
+                    }, namespace='/agent')
+                    log.info("[%s] Sent file (HTTP): %s (%s)"
+                             % (room_id[:12], uploaded.get('fileName'), uploaded.get('mimeType')))
+                    continue
+
                 meta = json.dumps({
                     'fileName': att['fileName'],
                     'mimeType': att['mimeType'],
