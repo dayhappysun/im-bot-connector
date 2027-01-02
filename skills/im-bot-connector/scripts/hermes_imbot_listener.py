@@ -28,7 +28,7 @@ Env:
 Credentials fall back to ~/.hermes/imbot_agent.json.
 """
 
-import os, re, sys, json, time, uuid, signal, shutil, logging, threading
+import os, re, sys, json, time, uuid, signal, shutil, logging, threading, traceback
 import subprocess, base64, mimetypes, asyncio, socket
 import socketio
 
@@ -44,6 +44,14 @@ IMBOT_SOURCE    = os.environ.get('IMBOT_SOURCE',    'imbot')
 IMBOT_HB_INTERVAL  = int(os.environ.get('IMBOT_HB_INTERVAL', '25'))
 IMBOT_STALE_AFTER  = int(os.environ.get('IMBOT_STALE_AFTER', '120'))
 IMBOT_AGENT_TIMEOUT = int(os.environ.get('IMBOT_AGENT_TIMEOUT', '3600'))
+# Event-loop starvation detector. A dedicated OS thread pokes the loop every
+# IMBOT_LIVENESS_TICK seconds; if the loop fails to answer for
+# IMBOT_LIVENESS_TIMEOUT the thread dumps every stack and exits non-zero so
+# supervisord (autorestart=true) brings up a fresh listener. Added 2027-01-02
+# after a synchronous /model handler froze the loop for 11 minutes and the
+# server marked the whole agent offline with no trace of where it hung.
+IMBOT_LIVENESS_TICK    = float(os.environ.get('IMBOT_LIVENESS_TICK', '5'))
+IMBOT_LIVENESS_TIMEOUT = float(os.environ.get('IMBOT_LIVENESS_TIMEOUT', '45'))
 AGENT_LOG_FILE  = os.path.expanduser(
     os.environ.get('IMBOT_AGENT_LOG', '~/.hermes/logs/agent.log'))
 
@@ -833,6 +841,16 @@ def probe_model(model):
             return True, ''
     err = ((r.stderr or '') + ' ' + (r.stdout or '')).strip()
     return False, (err[:140] or 'no output')
+
+def model_switch_busy_reply(target):
+    """Reply used when /model arrives while a turn is running in that room.
+
+    Switching the model blocks on the room lock (held for the whole turn), so
+    refuse fast instead of queueing behind a 60-minute turn.
+    """
+    return ("这个房间正在处理一条消息，模型切换要等它跑完。"
+            "请稍后再发 `/model %s`，或先发 `/model` 看当前模型。" % target)
+
 
 def handle_model_switch(room_id, target):
     lock = _room_lock(room_id)
@@ -1801,7 +1819,18 @@ async def async_main():
         if target is not None and not attachments:
             await sio.emit('typing:start', {'roomId': room_id}, namespace='/agent')
             try:
-                reply = handle_model_switch(room_id, target)
+                # NEVER call handle_model_switch() inline: it takes the room lock
+                # and runs a synchronous `subprocess.run()` probe. On 2027-01-02
+                # that blocked this whole event loop for 11 minutes while a turn
+                # held the room lock — heartbeats stopped, the server marked the
+                # agent offline and every room in the fleet went silent.
+                with _turn_guard:
+                    _busy = bool((_room_turn.get(room_id) or {}).get('running'))
+                if _busy and target != '':
+                    reply = model_switch_busy_reply(target)
+                else:
+                    reply = await asyncio.get_event_loop().run_in_executor(
+                        None, handle_model_switch, room_id, target)
                 await sio.emit('message:send',
                                {'roomId': room_id, 'content': reply, 'msgType': 'text'},
                                namespace='/agent')
@@ -2051,6 +2080,81 @@ async def async_main():
             await sio.disconnect()
 
 
+# ── Event-loop liveness watchdog (方案C 卡死探测器) ─────────────────────────
+def _dump_all_stacks(reason):
+    """Log every thread's stack so a future hang leaves a usable crime scene."""
+    try:
+        frames = sys._current_frames()
+        names = {t.ident: t.name for t in threading.enumerate()}
+        parts = ["==== EVENT LOOP STALLED (%s) ====" % reason]
+        for tid, frame in frames.items():
+            st = "".join(traceback.format_stack(frame))
+            parts.append("--- thread %s (%s) ---\n%s" % (tid, names.get(tid, '?'), st))
+        log.critical("\n".join(parts))
+    except Exception as e:
+        try:
+            log.critical("stack dump failed: %s" % e)
+        except Exception:
+            pass
+
+
+def _start_loop_liveness_watchdog(loop):
+    """Poke the event loop from a plain OS thread; hard-restart if it stops answering.
+
+    Why a thread and not an asyncio task: the failure mode we are guarding
+    against (2027-01-02: a synchronous /model handler blocked on a room lock
+    that a running turn held) freezes the loop itself, so no coroutine — not
+    even the existing heartbeat watchdog() — can ever run again. Only code on
+    a separate OS thread can observe that, dump the stacks, and exit so
+    supervisord (autorestart=true) respawns a healthy listener.
+    """
+    state = {'seen': time.time()}
+
+    def _mark():
+        state['seen'] = time.time()
+
+    def _run():
+        while not shutting_down:
+            time.sleep(IMBOT_LIVENESS_TICK)
+            if shutting_down:
+                return
+            before = state['seen']
+            try:
+                loop.call_soon_threadsafe(_mark)
+            except RuntimeError:
+                return          # loop already closed — shutting down normally
+            deadline = time.time() + IMBOT_LIVENESS_TIMEOUT
+            while time.time() < deadline and state['seen'] == before:
+                time.sleep(0.5)
+            if state['seen'] == before:
+                _dump_all_stacks(
+                    "event loop silent for %.0fs (tick=%.0fs)"
+                    % (IMBOT_LIVENESS_TIMEOUT, IMBOT_LIVENESS_TICK))
+                # Kill agent CLI children so they don't outlive us as orphans.
+                try:
+                    with _procs_guard:
+                        procs = list(_running_procs.values())
+                    for p in procs:
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                log.critical("Liveness watchdog: exiting(1) for supervisor restart")
+                try:
+                    log.handlers and [h.flush() for h in log.handlers]
+                except Exception:
+                    pass
+                os._exit(1)
+
+    t = threading.Thread(target=_run, daemon=True, name='loop-liveness-watchdog')
+    t.start()
+    log.info("   Liveness watchdog: tick=%.0fs timeout=%.0fs (hard restart on stall)"
+             % (IMBOT_LIVENESS_TICK, IMBOT_LIVENESS_TIMEOUT))
+    return t
+
+
 # ── Entry point ─────────────────────────────────────────────────────────────
 def main():
     global shutting_down
@@ -2076,6 +2180,8 @@ def main():
         except NotImplementedError:
             pass
 
+    # Watchdog from a real OS thread: survives a frozen event loop.
+    _start_loop_liveness_watchdog(loop)
     log.info("im-bot Agent Listener v6 (unified backend, async)")
     log.info("   Server: %s" % IMBOT_URL)
     log.info("   Invite code: %s..." % INVITE_CODE[:8])
